@@ -1,3 +1,4 @@
+from http import client
 import os
 import sys
 from pathlib import Path
@@ -8,12 +9,12 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import pandas as pd
 from dotenv import load_dotenv
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import GetCalendarRequest, MarketOrderRequest
-from alpaca.trading.enums import OrderSide, TimeInForce, AccountStatus
+from alpaca.trading.requests import GetCalendarRequest, MarketOrderRequest, GetOrdersRequest
+from alpaca.trading.enums import OrderSide, TimeInForce, AccountStatus, QueryOrderStatus
 
 from Strategy import generate_signals
-from Data import load_price_data
-
+from Data import load_price_data, refresh_live_prices, is_fresh, LIVE_TICKERS
+from alpaca.trading.requests import GetPortfolioHistoryRequest
 def place_order(client, symbol, side, qty, ref_price, dry_run=True):
     """Build a market order and submit it, or just log it if dry_run is True."""
     if side not in ("buy", "sell"):
@@ -86,6 +87,15 @@ def show_account(client):
     print(f"Account status: {account.status}")
     print(f"Equity:         ${equity:,.2f}")
     print(f"Buying power:   ${buying_power:,.2f}")
+    account = client.get_account()
+    print("equity:     ", account.equity)
+    print("last_equity:", account.last_equity)
+
+    history = client.get_portfolio_history(
+        GetPortfolioHistoryRequest(period="1W", timeframe="1D")
+    )
+    for ts, eq in zip(history.timestamp, history.equity):
+        print(ts, eq)
 
 
 def show_positions(client):
@@ -101,32 +111,33 @@ def show_positions(client):
             f"{float(p.market_value):>12.2f}"
             f"{float(p.unrealized_pl):>12.2f}"
         )
+def get_open_order_symbols(client):
+    """Symbols that already have an unfilled order waiting at Alpaca."""
+    orders = client.get_orders(
+        filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500)
+    )
+    return {o.symbol for o in orders}
 
 def is_dry_run():
     """Default to dry-run unless .env explicitly says DRY_RUN=false."""
     load_dotenv()
     return os.getenv("DRY_RUN", "true").strip().lower() != "false"
 
-def decide_action(last_row, previous_row, symbol, positions):
-    short_now = last_row["short_sma"]
-    long_now = last_row["long_sma"]
 
-    short_prev = previous_row["short_sma"]
-    long_prev = previous_row["long_sma"]
 
-    held = symbol in positions
+def decide_action(last_row, symbol, positions):
+    """Return 'buy', 'sell', or None based on the latest SMAs and current holdings."""
+    if pd.isna(last_row["sma_short"]) or pd.isna(last_row["sma_long"]):
+        return None  # not enough history for an opinion
 
-    # Bullish crossover: short SMA moves above long SMA
-    if short_prev <= long_prev and short_now > long_now and not held:
+    should_hold = last_row["sma_short"] > last_row["sma_long"]
+    do_hold = symbol in positions
+
+    if should_hold and not do_hold:
         return "buy"
-
-    # Bearish crossover: short SMA moves below long SMA
-    if short_prev >= long_prev and short_now < long_now and held:
+    if not should_hold and do_hold:
         return "sell"
-
     return None
-
-TICKERS = ["KO", "NVDA", "JNJ", "MSFT", "RIVN"]
 
 def main():
     client = get_trading_client()
@@ -141,34 +152,48 @@ def main():
     if not ok:
         return
 
+    try:
+        refresh_live_prices()
+    except Exception as e:
+        print(f"Price refresh failed: {e}. Not trading.")
+        return
+
+    trading_date = client.get_clock().timestamp.date()
     positions = {p.symbol: p for p in client.get_all_positions()}
-    held = "KO" in positions
-    qty = float(positions["KO"].qty)
 
-    for symbol in TICKERS:
-        df = load_price_data(symbol)
+    try:
+        pending = get_open_order_symbols(client)
+    except Exception as e:
+        print(f"Could not check open orders: {e}. Not trading.")
+        return
 
-        if df is None or len(df) < 2:
-            print(f"{symbol}: Not enough data")
+    for symbol in LIVE_TICKERS:
+        try:
+            df = load_price_data(symbol)
+        except FileNotFoundError:
+            print(f"{symbol}: no price file. Skipping.")
             continue
 
+        if not is_fresh(df, trading_date):
+            print(f"{symbol}: latest bar is {df.index[-1].date()}, "
+                  f"expected {trading_date}. Skipping.")
+            continue
+        
+        if symbol in pending:
+            print(f"{symbol}: open order already pending. Skipping.")
+            continue
+        
         df = generate_signals(df, ticker=symbol)
-
-        if len(df) < 2:
-            print(f"{symbol}: Not enough signal data")
-            continue
-
         last = df.iloc[-1]
-        previous = df.iloc[-2]
 
-        action = decide_action(last, previous, symbol, positions)
-
+        action = decide_action(last, symbol, positions)
         if action is None:
+            print(f"{symbol}: no action")
             continue
 
         if action == "buy":
-            qty = 1
-        elif action == "sell":
+            qty = 1  # placeholder until Risk.py sizes it
+        else:
             qty = float(positions[symbol].qty)
 
         place_order(
@@ -176,6 +201,8 @@ def main():
             symbol,
             action,
             qty,
-            float(last["close"]),
-            dry_run=dry_run
-    )
+            float(last["raw_close"]),
+            dry_run=dry_run,
+        )
+if __name__ == "__main__":
+    main()

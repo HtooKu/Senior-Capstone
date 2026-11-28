@@ -38,12 +38,14 @@ TICKERS = ["KO", "NVDA", "JNJ", "MSFT", "RIVN", "SPY"]   # SPY = market benchmar
 START_DATE = "2016-01-01"     # RIVN will just start at its IPO (late 2021)
 REQUEST_DELAY = 1.0           # seconds between calls (free tier: 50/hour)
 
-DATA_DIR = "data"
-RAW_DIR = os.path.join(DATA_DIR, "raw")
-PRICE_DIR = os.path.join(DATA_DIR, "prices")
-for d in (RAW_DIR, PRICE_DIR):
-    os.makedirs(d, exist_ok=True)
+from pathlib import Path
 
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+RAW_DIR = DATA_DIR / "raw"
+PRICE_DIR = DATA_DIR / "prices"
+for d in (RAW_DIR, PRICE_DIR):
+    d.mkdir(parents=True, exist_ok=True)
 
 # ------------------------------------------------------------------
 # API CALLS
@@ -155,20 +157,46 @@ def load_price_data(ticker: str) -> pd.DataFrame:
         "raw_close": df["close"],
     })
 
+def update_ticker(ticker: str, refresh: bool = False):
+    """Download (or load) one ticker, write its CSV, and return (meta, df)."""
+    meta, prices = download_ticker(ticker, refresh=refresh)
+    df = prices_to_frame(prices)
+    df.to_csv(os.path.join(PRICE_DIR, f"{ticker}.csv"))
+    return meta, df
+LIVE_TICKERS = [t for t in TICKERS if t != "SPY"]
 
+
+def refresh_live_prices(tickers=LIVE_TICKERS):
+    """Re-download full history so the CSVs are current. Raises on any failure."""
+    for ticker in tickers:
+        update_ticker(ticker, refresh=True)
+
+def is_fresh(df: pd.DataFrame, trading_date) -> bool:
+    """True if the last bar is for the given trading date."""
+    return df.index[-1].date() == trading_date
+def _api_key() -> str:
+    key = os.environ.get("TIINGO_API_KEY")
+    if not key:
+        raise RuntimeError(
+            "TIINGO_API_KEY is not set. See the setup notes at the top of data.py."
+        )
+    return key
 # ------------------------------------------------------------------
 # MAIN
 # ------------------------------------------------------------------
 def main():
+    try:
+        _api_key()
+    except RuntimeError as e:
+        sys.exit(str(e))
+
     refresh = "--refresh" in sys.argv
     summary = []
 
     for i, ticker in enumerate(TICKERS, start=1):
         print(f"[{i}/{len(TICKERS)}] {ticker}")
         try:
-            meta, prices = download_ticker(ticker, refresh=refresh)
-            df = prices_to_frame(prices)
-            df.to_csv(os.path.join(PRICE_DIR, f"{ticker}.csv"))
+            meta, df = update_ticker(ticker, refresh=refresh)
 
             problems = validate(ticker, df)
             print(f"   {len(df)} rows, {df.index[0].date()} -> {df.index[-1].date()}"
@@ -191,6 +219,7 @@ def main():
 
     pd.DataFrame(summary).to_csv(os.path.join(DATA_DIR, "tickers.csv"), index=False)
     print(f"\nDone. Summary saved to {os.path.join(DATA_DIR, 'tickers.csv')}")
+
 
     # >>> INSERT LATER <<< SEC EDGAR financials (filing-date keyed) and FRED (VIX, T-bill)
     # downloads go here or in a second file, following the same "save raw JSON first" pattern.
