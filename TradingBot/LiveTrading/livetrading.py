@@ -1,4 +1,4 @@
-from http import client
+
 import os
 import sys
 from pathlib import Path
@@ -11,10 +11,14 @@ from dotenv import load_dotenv
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import GetCalendarRequest, MarketOrderRequest, GetOrdersRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, AccountStatus, QueryOrderStatus
-
+from Risk import AccountState, Position, check_order, stops_to_execute
 from Strategy import generate_signals
 from Data import load_price_data, refresh_live_prices, is_fresh, LIVE_TICKERS
 from alpaca.trading.requests import GetPortfolioHistoryRequest
+
+
+
+
 def place_order(client, symbol, side, qty, ref_price, dry_run=True):
     """Build a market order and submit it, or just log it if dry_run is True."""
     if side not in ("buy", "sell"):
@@ -139,6 +143,31 @@ def decide_action(last_row, symbol, positions):
         return "sell"
     return None
 
+
+def build_account_state(client):
+    """Snapshot of the Alpaca account in the shape Risk.py expects."""
+    account = client.get_account()
+    state = AccountState(
+        cash=float(account.cash),                     # not buying_power (margin inflates it)
+        day_start_equity=float(account.last_equity),  # equity at the previous close
+    )
+    for p in client.get_all_positions():
+        state.positions[p.symbol] = Position(
+            shares=int(float(p.qty)),                 # Alpaca returns qty as a string
+            entry_price=float(p.avg_entry_price),
+            last_price=float(p.current_price),
+        )
+    return state
+def apply_to_state(state, side, symbol, qty, price):
+    """Update the snapshot after an approved order so later checks see it."""
+    if side == "buy":
+        state.cash -= qty * price
+        state.positions[symbol] = Position(qty, price, price)
+    else:
+        state.cash += qty * price
+        state.positions.pop(symbol, None)
+
+
 def main():
     client = get_trading_client()
     dry_run = is_dry_run()
@@ -159,7 +188,6 @@ def main():
         return
 
     trading_date = client.get_clock().timestamp.date()
-    positions = {p.symbol: p for p in client.get_all_positions()}
 
     try:
         pending = get_open_order_symbols(client)
@@ -167,7 +195,42 @@ def main():
         print(f"Could not check open orders: {e}. Not trading.")
         return
 
+    # Build one account snapshot for all risk decisions.
+    state = build_account_state(client)
+    stopped = set()
+
+    # 1. Check stop-losses first.
+    for symbol in stops_to_execute(state):
+        # Only allow stop-losses on tickers managed by this bot.
+        if symbol not in LIVE_TICKERS or symbol in pending:
+            continue
+
+        price = state.positions[symbol].last_price
+        decision = check_order("sell", symbol, price, state)
+
+        print(decision.reason)
+
+        if decision.allowed:
+            place_order(
+                client, symbol, "sell",
+                decision.shares, price, dry_run=dry_run
+            )
+            apply_to_state(
+                state, "sell", symbol, decision.shares, price
+            )
+            stopped.add(symbol)
+
+    # 2. Process the strategy signals.
     for symbol in LIVE_TICKERS:
+
+        if symbol in stopped:
+            print(f"{symbol}: stopped out this run. Skipping.")
+            continue
+
+        if symbol in pending:
+            print(f"{symbol}: open order already pending. Skipping.")
+            continue
+
         try:
             df = load_price_data(symbol)
         except FileNotFoundError:
@@ -175,34 +238,83 @@ def main():
             continue
 
         if not is_fresh(df, trading_date):
-            print(f"{symbol}: latest bar is {df.index[-1].date()}, "
-                  f"expected {trading_date}. Skipping.")
+            print(
+                f"{symbol}: latest bar is {df.index[-1].date()}, "
+                f"expected {trading_date}. Skipping."
+            )
             continue
-        
-        if symbol in pending:
-            print(f"{symbol}: open order already pending. Skipping.")
-            continue
-        
+
         df = generate_signals(df, ticker=symbol)
         last = df.iloc[-1]
+        price = float(last["raw_close"])
 
-        action = decide_action(last, symbol, positions)
+        action = decide_action(last, symbol, state.positions)
+
         if action is None:
             print(f"{symbol}: no action")
             continue
 
-        if action == "buy":
-            qty = 1  # placeholder until Risk.py sizes it
-        else:
-            qty = float(positions[symbol].qty)
+        # Risk.py determines whether the order is allowed and its size.
+        decision = check_order(action, symbol, price, state)
+        print(decision.reason)
 
+        if not decision.allowed:
+            continue
+
+        # Use the quantity approved by Risk.py, not a placeholder.
         place_order(
             client,
             symbol,
             action,
-            qty,
-            float(last["raw_close"]),
+            decision.shares,
+            price,
             dry_run=dry_run,
         )
+
+        # Update our snapshot before evaluating the next ticker.
+        apply_to_state(
+            state, action, symbol, decision.shares, price
+        )
+
+
 if __name__ == "__main__":
     main()
+
+
+
+# if __name__ == "__main__":
+#     client = get_trading_client()
+#     state = build_account_state(client)
+
+#     for symbol in LIVE_TICKERS:
+#         df = load_price_data(symbol)
+#         price = float(df["raw_close"].iloc[-1])
+
+#         decision = check_order("buy", symbol, price, state)
+#         print(f"{symbol} @ ${price:,.2f} -> {decision.reason}")
+
+#         if decision.allowed:
+#             apply_to_state(state, "buy", symbol, decision.shares, price)
+
+#         print(f"   cash ${state.cash:,.0f} | exposure ${state.exposure:,.0f} "
+#               f"({state.exposure / state.equity:.1%} of equity) | "
+#               f"{len(state.positions)} positions")
+
+
+# Test for Equity and Cash calculations
+# if __name__ == "__main__":
+#     client = get_trading_client()
+#     state = build_account_state(client)
+#     account = client.get_account()
+
+#     print("state.cash:     ", state.cash)
+#     print("state.equity:   ", state.equity)
+#     print("account.equity: ", float(account.equity))
+#     for sym, pos in state.positions.items():
+#         print(sym, pos.shares, pos.entry_price, pos.last_price)
+
+
+
+
+# if __name__ == "__main__":
+#     main()

@@ -42,7 +42,7 @@ class RiskLimits:
     max_position_pct: float = 0.20      # one stock <= 20% of equity
     max_total_exposure_pct: float = 0.80  # all stocks <= 80% of equity
     min_cash_reserve_pct: float = 0.10  # keep >= 10% of equity in cash
-    max_open_positions: int = 5
+    max_open_positions: int = 6         # Changed to keep USAR
     stop_loss_pct: float = 0.08         # exit if price is 8% below entry
     max_daily_loss_pct: float = 0.03    # halt new buys if equity drops 3% in a day
 

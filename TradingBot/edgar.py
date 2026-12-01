@@ -35,7 +35,7 @@ import requests
 # ------------------------------------------------------------------
 # SETTINGS
 # ------------------------------------------------------------------
-TICKERS = ["KO", "NVDA", "JNJ", "MSFT", "RIVN"]   # SPY is an ETF: it has no company financials
+TICKERS = ["KO", "NVDA", "JNJ", "MSFT", "RIVN", "USAR"]   # SPY is an ETF: it has no company financials
 REQUEST_DELAY = 0.5        # SEC allows up to 10 requests/second; this is well under
 TICKER_MAP_URL = "https://www.sec.gov/files/company_tickers.json"
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
